@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
-import os
 import tempfile
 from pathlib import Path
 
@@ -13,6 +13,7 @@ from aiogram.types import Message
 
 from toolbox.config import settings
 from toolbox.github_search import search_repositories
+from toolbox.gemini import ask_gemini
 from toolbox.zip_inspector import inspect_zip, ZipInspectionError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -33,6 +34,7 @@ async def start(message: Message) -> None:
     await message.answer(
         "🧰 <b>TOOLBOX AI</b>\nOpen-source tool discovery and safe ZIP inspection.\n\n"
         "Commands:\n/search python image processing — find GitHub projects\n"
+        "/ask suggest open-source tools for audio cleanup — ask Gemini\n"
         "/inspect — then upload a ZIP to inspect it\n/status — bot configuration status\n/whoami — show your Telegram numeric ID\n/help — help\n\n"
         "⚠️ Uploaded code is inspected only; it is not executed.",
         parse_mode="HTML",
@@ -64,6 +66,30 @@ async def status(message: Message) -> None:
     )
 
 
+@dp.message(Command("ask"))
+async def ask(message: Message) -> None:
+    if not is_admin(message):
+        await deny_unconfigured(message)
+        return
+    prompt = (message.text or "").partition(" ")[2].strip()
+    if not prompt:
+        await message.answer("Usage: /ask suggest open-source tools for audio cleanup")
+        return
+    await message.answer("🤖 Asking Gemini...")
+    try:
+        answer = await ask_gemini(prompt)
+    except RuntimeError as exc:
+        await message.answer(str(exc))
+        return
+    except httpx.HTTPError as exc:
+        log.warning("Gemini request failed (%s)", type(exc).__name__)
+        await message.answer("Gemini request failed. Check API quota, key configuration and model availability.")
+        return
+    # Telegram messages are limited; split long responses into safe plain-text chunks.
+    for offset in range(0, len(answer), 3800):
+        await message.answer(answer[offset:offset + 3800])
+
+
 @dp.message(Command("search"))
 async def search(message: Message) -> None:
     if not is_admin(message):
@@ -77,7 +103,7 @@ async def search(message: Message) -> None:
     try:
         results = await search_repositories(query)
     except httpx.HTTPError as exc:
-        log.warning("GitHub search failed: %s", exc)
+        log.warning("GitHub search failed (%s)", type(exc).__name__)
         await message.answer("GitHub search failed. Please try again later.")
         return
     if not results:
@@ -85,8 +111,13 @@ async def search(message: Message) -> None:
         return
     lines = ["<b>GitHub results</b>"]
     for i, item in enumerate(results, 1):
-        lines.append(f"\n{i}. <a href=\"{item['url']}\">{item['name']}</a> ⭐ {item['stars']}\n"
-                     f"Language: {item['language']} | License: {item['license']}\n{item['description'][:240]}")
+        url = html.escape(item["url"], quote=True)
+        name = html.escape(item["name"])
+        language = html.escape(item["language"])
+        license_name = html.escape(item["license"])
+        description = html.escape(item["description"][:240])
+        lines.append(f"\n{i}. <a href=\"{url}\">{name}</a> ⭐ {item['stars']}\n"
+                     f"Language: {language} | License: {license_name}\n{description}")
     await message.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
 
@@ -127,9 +158,9 @@ async def inspect_document(message: Message, bot: Bot) -> None:
     await message.answer(
         "<b>ZIP inspection report</b>\n"
         f"Files: {report['file_count']}\nUnpacked size: {report['unpacked_bytes'] // (1024 * 1024)} MB\n"
-        f"Top-level entries: {', '.join(report['top_level']) or 'none'}\n"
-        f"Entry hints: {', '.join(report['entry_hints']) or 'none'}\n\n"
-        "Warnings:\n" + "\n".join(f"• {w}" for w in warnings[:10]) +
+        f"Top-level entries: {html.escape(', '.join(report['top_level']) or 'none')}\n"
+        f"Entry hints: {html.escape(', '.join(report['entry_hints']) or 'none')}\n\n"
+        "Warnings:\n" + "\n".join(f"• {html.escape(w)}" for w in warnings[:10]) +
         "\n\nExecution: <b>disabled</b>. Inspection does not prove a ZIP is safe.",
         parse_mode="HTML",
     )
